@@ -22,6 +22,8 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
     <!-- jsPDF 导出库 -->
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <!-- JSZip 批量打包库 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -95,6 +97,50 @@
         </div>
     </div>
 
+    <!-- 多文件导出结果弹窗 -->
+    <div class="result-modal-card" id="modal-export-results">
+        <div class="sidebar-header">
+            <h3><i class="fa-solid fa-folder-open"></i> 已盖好的文件</h3>
+            <button class="icon-btn" id="btn-close-results"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+
+        <div class="result-toolbar">
+            <label class="result-select-all">
+                <input type="checkbox" id="check-all-results" checked>
+                <span>全选</span>
+            </label>
+            <div class="result-format-seg" id="result-format-seg">
+                <button class="active" data-format="pdf">PDF</button>
+                <button data-format="png">PNG</button>
+                <button data-format="jpg">JPG</button>
+            </div>
+            <span class="result-count" id="result-count">已选 0 份</span>
+        </div>
+
+        <div class="result-list" id="result-list"></div>
+
+        <div class="result-footer">
+            <button class="glass-btn" id="btn-close-results-footer">关闭</button>
+            <button class="glass-btn primary" id="btn-download-selected">
+                <i class="fa-solid fa-file-zipper"></i> 打包下载所选
+            </button>
+        </div>
+    </div>
+
+    <!-- 结果大图预览 -->
+    <div class="result-preview-overlay" id="result-preview-overlay">
+        <div class="result-preview-header">
+            <span id="result-preview-title"></span>
+            <button class="icon-btn result-preview-close" id="btn-close-preview"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+        <div class="result-preview-stage">
+            <button class="preview-nav prev" id="btn-preview-prev"><i class="fa-solid fa-chevron-left"></i></button>
+            <img id="result-preview-img" alt="预览">
+            <button class="preview-nav next" id="btn-preview-next"><i class="fa-solid fa-chevron-right"></i></button>
+        </div>
+        <div class="result-preview-page" id="result-preview-page"></div>
+    </div>
+
     <div class="app-container">
         <!-- 通用弹窗遮罩层 -->
         <div class="modal-backdrop" id="modal-backdrop"></div>
@@ -123,7 +169,7 @@
                 </button>
 
                 <!-- 隐藏的全局文件选择器 -->
-                <input type="file" id="file-input-doc" accept="image/*,application/pdf" style="display: none;">
+                <input type="file" id="file-input-doc" accept="image/*,application/pdf" multiple style="display: none;">
 
                 <button id="btn-toggle-right-sidebar" class="glass-btn xs primary-subtle mobile-only">
                     <i class="fa-solid fa-sliders"></i> 微调
@@ -190,6 +236,28 @@
                     <button id="btn-rotate-right" class="icon-btn" title="向右旋转 90°"><i class="fa-solid fa-rotate-right"></i></button>
                 </div>
 
+                <!-- 多文件盖章方式切换栏 -->
+                <div class="multi-mode-bar glass-pill hidden" id="multi-mode-bar">
+                    <span class="multi-mode-label"><i class="fa-solid fa-layer-group"></i> 多文件</span>
+                    <div class="mode-segment multi-seg">
+                        <button class="mode-btn active" data-sealmode="sequence" id="btn-seal-sequence">
+                            <i class="fa-solid fa-file-circle-check"></i> 逐份盖章
+                        </button>
+                        <button class="mode-btn" data-sealmode="batch" id="btn-seal-batch">
+                            <i class="fa-solid fa-clone"></i> 批量盖章
+                        </button>
+                    </div>
+                    <span class="multi-doc-indicator" id="multi-doc-indicator">1/1</span>
+                </div>
+
+                <!-- 逐份盖章：上一份 / 下一份 -->
+                <button class="doc-nav-btn prev glass-pill hidden" id="btn-doc-prev" title="上一份">
+                    <i class="fa-solid fa-chevron-left"></i><span>上一份</span>
+                </button>
+                <button class="doc-nav-btn next glass-pill hidden" id="btn-doc-next" title="下一份">
+                    <span>下一份</span><i class="fa-solid fa-chevron-right"></i>
+                </button>
+
                 <div class="canvas-stage" id="canvas-stage">
                     <canvas id="doc-canvas"></canvas>
                     <div id="stamp-layer" class="stamp-layer"></div>
@@ -204,7 +272,7 @@
                             <i class="fa-solid fa-cloud-arrow-up"></i>
                         </div>
                         <h2>单击或拖拽文件到此处上传文档</h2>
-                        <p>支持 PNG、JPG、WEBP、PDF 格式文档</p>
+                        <p>支持批量上传 PNG、JPG、WEBP、PDF 格式文档</p>
                     </div>
                 </div>
 
@@ -377,7 +445,7 @@
                         <span class="step-num">1</span>
                         <div class="step-text">
                             <strong>上传文档</strong>
-                            <p>单击或拖拽文件到画布中央区域，支持 PNG、JPG、WEBP、PDF 格式文档。</p>
+                            <p>单击或拖拽文件到画布中央区域，支持批量上传 PNG、JPG、WEBP、PDF 格式文档。上传多个文件后可选择逐份盖章或批量盖章。</p>
                         </div>
                     </li>
                     <li class="onboard-step">

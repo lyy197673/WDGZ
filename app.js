@@ -153,15 +153,8 @@ function hideOnboard() {
 }
 
 // --- 全局状态 ---
-const state = {
-    zoom: 1.0,
-    panX: 0,
-    panY: 0,
-    isPanning: false,
-    startPanX: 0,
-    startPanY: 0,
-
-    doc: {
+function createEmptyDoc() {
+    return {
         file: null,
         type: null,
         pdfDoc: null,
@@ -172,8 +165,28 @@ const state = {
         rotation: 0,          // 文档旋转角度（0 / 90 / 180 / 270）
         imageObj: null,       // 缓存已解码的图片对象，避免旋转时反复解码
         imageFile: null,      // 图片缓存对应的 File 引用
-        imageObjectUrl: null  // 用于释放 object URL
-    },
+        imageObjectUrl: null, // 用于释放 object URL
+        placedStamps: {},     // 该文档各页面的印章
+        pageDims: {},         // 各页面尺寸缓存
+        name: '',
+        loaded: false
+    };
+}
+
+const state = {
+    zoom: 1.0,
+    panX: 0,
+    panY: 0,
+    isPanning: false,
+    startPanX: 0,
+    startPanY: 0,
+
+    // 多文件支持
+    docs: [],
+    activeDocIndex: 0,
+    sealMode: 'single',       // single | sequence | batch
+
+    doc: createEmptyDoc(),
 
     stampLibrary: [],
     openFolders: new Set(),
@@ -181,6 +194,17 @@ const state = {
     selectedStampId: null,
     nextStampId: 1,
     selectedExportFormat: 'pdf'
+};
+
+// 当前文档的印章对象引用（与 state.doc.placedStamps 保持同步）
+state.placedStamps = state.doc.placedStamps;
+
+// 多文件导出结果状态
+const resultsState = {
+    items: [],
+    format: 'pdf',
+    generating: false,
+    preview: { index: -1, pageNum: 1 }
 };
 
 // 触摸双指捏合缩放状态追踪
@@ -212,6 +236,29 @@ const dom = {
     btnOpenExportModal: document.getElementById('btn-open-export-modal'),
     btnConfirmExport: document.getElementById('btn-confirm-export'),
     inputCustomFilename: document.getElementById('input-custom-filename'),
+
+    // 多文件盖章控制
+    multiModeBar: document.getElementById('multi-mode-bar'),
+    multiDocIndicator: document.getElementById('multi-doc-indicator'),
+    btnDocPrev: document.getElementById('btn-doc-prev'),
+    btnDocNext: document.getElementById('btn-doc-next'),
+
+    // 多文件导出结果弹窗
+    modalExportResults: document.getElementById('modal-export-results'),
+    resultList: document.getElementById('result-list'),
+    resultCount: document.getElementById('result-count'),
+    checkAllResults: document.getElementById('check-all-results'),
+    resultFormatSeg: document.getElementById('result-format-seg'),
+    btnDownloadSelected: document.getElementById('btn-download-selected'),
+    btnCloseResults: document.getElementById('btn-close-results'),
+    btnCloseResultsFooter: document.getElementById('btn-close-results-footer'),
+    resultPreviewOverlay: document.getElementById('result-preview-overlay'),
+    resultPreviewImg: document.getElementById('result-preview-img'),
+    resultPreviewTitle: document.getElementById('result-preview-title'),
+    resultPreviewPage: document.getElementById('result-preview-page'),
+    btnPrevPreview: document.getElementById('btn-preview-prev'),
+    btnNextPreview: document.getElementById('btn-preview-next'),
+    btnClosePreview: document.getElementById('btn-close-preview'),
 
     fileInputDoc: document.getElementById('file-input-doc'),
     stampCategories: document.getElementById('stamp-categories'),
@@ -331,12 +378,16 @@ const sealMakerBridge = {
             stampLayer?.classList.add('hidden');
             sealCanvas?.classList.remove('hidden');
             dropZone?.classList.add('hidden');
+            document.getElementById('multi-mode-bar')?.classList.add('hidden');
+            dom.btnDocPrev?.classList.add('hidden');
+            dom.btnDocNext?.classList.add('hidden');
         } else {
             docCanvas?.classList.remove('hidden');
             stampLayer?.classList.remove('hidden');
             sealCanvas?.classList.add('hidden');
             if (!state.doc.file) dropZone?.classList.remove('hidden');
             else dropZone?.classList.add('hidden');
+            updateMultiDocUI();
         }
 
         const propContent = document.getElementById('prop-content');
@@ -636,23 +687,24 @@ function closeModals() {
     dom.sidebarLeft.classList.remove('show');
     dom.sidebarRight.classList.remove('show');
     if (dom.modalExportFormat) dom.modalExportFormat.classList.remove('show');
+    if (dom.modalExportResults) dom.modalExportResults.classList.remove('show');
+    if (dom.resultPreviewOverlay) dom.resultPreviewOverlay.classList.remove('show');
     dom.modalBackdrop.classList.remove('show');
 }
 
-// 重置清空画布文档
+// 重置清空画布文档（含多文件状态）
 function resetDocument() {
-    if (state.doc.imageObjectUrl) {
-        URL.revokeObjectURL(state.doc.imageObjectUrl);
-    }
+    state.docs.forEach(d => {
+        if (d.imageObjectUrl) URL.revokeObjectURL(d.imageObjectUrl);
+    });
 
-    state.doc = {
-        file: null, type: null, pdfDoc: null,
-        currentPage: 1, totalPages: 1,
-        originalWidth: 0, originalHeight: 0,
-        rotation: 0, imageObj: null, imageFile: null, imageObjectUrl: null
-    };
-    state.placedStamps = {};
-    deselectStamp();
+    state.docs = [];
+    state.activeDocIndex = 0;
+    state.sealMode = 'single';
+    state.doc = createEmptyDoc();
+    state.placedStamps = state.doc.placedStamps;
+    state.selectedStampId = null;
+    closeResultsModal();
 
     const ctx = dom.docCanvas.getContext('2d');
     ctx.clearRect(0, 0, dom.docCanvas.width, dom.docCanvas.height);
@@ -660,9 +712,21 @@ function resetDocument() {
     dom.docCanvas.height = 0;
     dom.stampLayer.innerHTML = '';
 
+    // 清空画布舞台尺寸与变换，避免上一份文件的画布占位残留
+    dom.canvasStage.style.width = '0px';
+    dom.canvasStage.style.height = '0px';
+    dom.canvasStage.style.transform = '';
+    dom.canvasStage.classList.add('hidden');
+    state.zoom = 1.0;
+    state.panX = 0;
+    state.panY = 0;
+    if (dom.zoomLevelText) dom.zoomLevelText.textContent = '100%';
+
     dom.pageControls.style.display = 'none';
     dom.dropZone.classList.remove('hidden');
     dom.fileInputDoc.value = '';
+    updatePropUI();
+    updateMultiDocUI();
 }
 
 // 清除当前页面印章
@@ -716,11 +780,67 @@ function initEvents() {
             showToast('当前画布暂无内容，请先上传文档！');
             return;
         }
-        openExportModal();
+        if (state.docs.length > 1) {
+            openResultsModal();
+        } else {
+            openExportModal();
+        }
     });
     
     dom.modalBackdrop?.addEventListener('click', closeModals);
     document.querySelectorAll('.btn-close-modal, .btn-close-export-modal').forEach(btn => btn.addEventListener('click', closeModals));
+
+    // 多文件盖章方式与切换
+    document.querySelectorAll('[data-sealmode]').forEach(btn => {
+        btn.addEventListener('click', () => setSealMode(btn.dataset.sealmode));
+    });
+    dom.btnDocPrev?.addEventListener('click', () => switchDocument(-1));
+    dom.btnDocNext?.addEventListener('click', () => switchDocument(1));
+
+    // 多文件导出结果弹窗
+    dom.btnCloseResults?.addEventListener('click', closeResultsModal);
+    dom.btnCloseResultsFooter?.addEventListener('click', closeResultsModal);
+    dom.checkAllResults?.addEventListener('change', (e) => {
+        const checked = e.target.checked;
+        resultsState.items.forEach(item => { item.selected = checked; });
+        renderResultSelectionState();
+    });
+    dom.resultFormatSeg?.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-format]');
+        if (!btn) return;
+        resultsState.format = btn.dataset.format;
+        dom.resultFormatSeg.querySelectorAll('button').forEach(b => {
+            b.classList.toggle('active', b === btn);
+        });
+    });
+    dom.resultList?.addEventListener('click', (e) => {
+        const thumb = e.target.closest('.result-thumb');
+        if (thumb) {
+            const idx = Number(thumb.dataset.index);
+            const doc = resultsState.items[idx]?.doc;
+            if (doc) openResultPreview(idx, getPreviewPage(doc));
+            return;
+        }
+        const dl = e.target.closest('.result-download-one');
+        if (dl) {
+            downloadResultItem(Number(dl.dataset.index));
+        }
+    });
+    dom.resultList?.addEventListener('change', (e) => {
+        if (!e.target.matches('[data-role="select"]')) return;
+        const idx = Number(e.target.dataset.index);
+        if (resultsState.items[idx]) {
+            resultsState.items[idx].selected = e.target.checked;
+            renderResultSelectionState();
+        }
+    });
+    dom.btnDownloadSelected?.addEventListener('click', downloadSelectedResults);
+    dom.btnClosePreview?.addEventListener('click', closeResultPreview);
+    dom.btnPrevPreview?.addEventListener('click', () => changePreviewPage(-1));
+    dom.btnNextPreview?.addEventListener('click', () => changePreviewPage(1));
+    dom.resultPreviewOverlay?.addEventListener('click', (e) => {
+        if (e.target === dom.resultPreviewOverlay) closeResultPreview();
+    });
 
     // 导出格式切换
     document.querySelectorAll('.format-card').forEach(card => {
@@ -769,14 +889,14 @@ function initEvents() {
     });
 
     dom.fileInputDoc.addEventListener('change', (e) => {
-        if (e.target.files[0]) loadDocument(e.target.files[0]);
+        if (e.target.files && e.target.files.length) loadDocuments(e.target.files);
     });
 
     window.addEventListener('dragover', (e) => e.preventDefault());
     window.addEventListener('drop', (e) => {
         e.preventDefault();
-        if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-            loadDocument(e.dataTransfer.files[0]);
+        if (e.dataTransfer.files && e.dataTransfer.files.length) {
+            loadDocuments(e.dataTransfer.files);
         }
     });
 
@@ -947,38 +1067,204 @@ function initEvents() {
 }
 
 // --- 加载与绘制文档 ---
+function createDocEntry(file) {
+    const doc = createEmptyDoc();
+    doc.file = file;
+    doc.name = file.name || '未命名文档';
+    return doc;
+}
+
+function isPdfFile(file) {
+    return file && (file.type === 'application/pdf' || /\.pdf$/i.test(file.name || ''));
+}
+
+function isSupportedDoc(file) {
+    if (!file) return false;
+    if (isPdfFile(file)) return true;
+    if (file.type && file.type.startsWith('image/')) return true;
+    return /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name || '');
+}
+
+// 单个文件入口（保持原有流程）
 async function loadDocument(file) {
-    // 换新文档前先释放旧图片的 object URL
-    if (state.doc.imageObjectUrl) {
-        URL.revokeObjectURL(state.doc.imageObjectUrl);
-        state.doc.imageObjectUrl = null;
+    await loadDocuments([file]);
+}
+
+// 多文件入口：单文件沿用原流程，多文件进入逐份/批量盖章流程
+async function loadDocuments(fileList) {
+    const files = Array.from(fileList || []).filter(isSupportedDoc);
+    if (!files.length) {
+        showToast('仅支持 PNG、JPG、WEBP、PDF 格式文档');
+        return;
     }
 
-    state.doc.file = file;
-    state.doc.rotation = 0;     // 换新文档时角度归零
-    state.doc.imageObj = null;
-    state.doc.imageFile = null;
-    state.placedStamps = {};
-    deselectStamp();
+    resetDocument();
 
-    if (file.type === 'application/pdf') {
-        state.doc.type = 'pdf';
-        const buffer = await file.arrayBuffer();
-        state.doc.pdfDoc = await pdfjsLib.getDocument({ data: buffer }).promise;
-        state.doc.totalPages = state.doc.pdfDoc.numPages;
-        state.doc.currentPage = 1;
-        dom.pageControls.style.display = 'flex';
-        await renderPDFPage(1);
-    } else if (file.type.startsWith('image/')) {
-        state.doc.type = 'image';
-        state.doc.totalPages = 1;
-        state.doc.currentPage = 1;
-        dom.pageControls.style.display = 'none';
-        await renderImageFile(file);
+    const docs = files.map(createDocEntry);
+    const preparedDocs = [];
+
+    for (let i = 0; i < docs.length; i++) {
+        if (docs.length > 1) {
+            showToast(`正在加载 ${i + 1}/${docs.length}：${docs[i].name}`);
+        }
+        try {
+            await prepareDoc(docs[i]);
+            preparedDocs.push(docs[i]);
+        } catch (e) {
+            console.error(e);
+            showToast(`文件加载失败：${docs[i].name}`);
+        }
     }
 
+    if (!preparedDocs.length) {
+        resetDocument();
+        showToast('文件加载失败，请检查文件是否损坏');
+        return;
+    }
+
+    state.docs = preparedDocs;
+    state.activeDocIndex = 0;
+    state.doc = state.docs[0];
+    state.placedStamps = state.doc.placedStamps;
+    state.sealMode = state.docs.length > 1 ? 'sequence' : 'single';
     dom.dropZone.classList.add('hidden');
+
+    await renderActiveDoc();
+    updateMultiDocUI();
     resetViewFit();
+
+    if (state.docs.length > 1) {
+        showToast(`已加载 ${state.docs.length} 份文件，可选择逐份或批量盖章`);
+    } else {
+        showToast('文档加载完成');
+    }
+}
+
+async function prepareDoc(doc) {
+    if (isPdfFile(doc.file)) {
+        doc.type = 'pdf';
+        const buffer = await doc.file.arrayBuffer();
+        doc.pdfDoc = await pdfjsLib.getDocument({ data: buffer }).promise;
+        doc.totalPages = doc.pdfDoc.numPages;
+        doc.currentPage = 1;
+
+        const page = await doc.pdfDoc.getPage(1);
+        const rotation = normalizeAngle(page.rotate || 0);
+        const viewport = page.getViewport({ scale: 2.0, rotation });
+        doc.originalWidth = viewport.width;
+        doc.originalHeight = viewport.height;
+        doc.pageDims[1] = { w: viewport.width, h: viewport.height };
+    } else {
+        doc.type = 'image';
+        doc.totalPages = 1;
+        doc.currentPage = 1;
+
+        await new Promise((resolve) => {
+            const objectUrl = URL.createObjectURL(doc.file);
+            const img = new Image();
+            img.onload = () => {
+                doc.imageObj = img;
+                doc.imageFile = doc.file;
+                doc.imageObjectUrl = objectUrl;
+                doc.originalWidth = img.naturalWidth || img.width;
+                doc.originalHeight = img.naturalHeight || img.height;
+                doc.pageDims[1] = { w: doc.originalWidth, h: doc.originalHeight };
+                resolve();
+            };
+            img.onerror = () => {
+                URL.revokeObjectURL(objectUrl);
+                showToast(`图片加载失败：${doc.name}`);
+                resolve();
+            };
+            img.src = objectUrl;
+        });
+    }
+    doc.loaded = true;
+}
+
+async function renderActiveDoc() {
+    state.doc = state.docs[state.activeDocIndex] || createEmptyDoc();
+    state.placedStamps = state.doc.placedStamps;
+    state.selectedStampId = null;
+
+    if (!state.doc.file) {
+        updatePropUI();
+        return;
+    }
+
+    if (state.doc.type === 'pdf') {
+        dom.pageControls.style.display = 'flex';
+        await renderPDFPage(state.doc.currentPage);
+    } else {
+        dom.pageControls.style.display = 'none';
+        await renderImageFile(state.doc.file);
+    }
+    updatePropUI();
+}
+
+// 切换当前盖章文件
+async function goToDoc(index) {
+    if (index < 0 || index >= state.docs.length) return;
+    state.activeDocIndex = index;
+    state.doc = state.docs[index];
+    state.placedStamps = state.doc.placedStamps;
+    state.selectedStampId = null;
+    updatePropUI();
+
+    if (state.doc.type === 'pdf') {
+        dom.pageControls.style.display = 'flex';
+        await renderPDFPage(state.doc.currentPage);
+    } else {
+        dom.pageControls.style.display = 'none';
+        await renderImageFile(state.doc.file);
+    }
+
+    updateMultiDocUI();
+    resetViewFit();
+    const base = (state.doc.name || '').replace(/\.[^/.]+$/, '');
+    showToast(`第 ${index + 1}/${state.docs.length} 份：${base}`);
+}
+
+function switchDocument(delta) {
+    goToDoc(state.activeDocIndex + delta);
+}
+
+// 多文件盖章模式：逐份 / 批量
+async function setSealMode(mode) {
+    if (state.docs.length < 2) return;
+    state.sealMode = mode;
+
+    if (mode === 'batch' && state.activeDocIndex !== 0) {
+        await goToDoc(0);
+    }
+
+    updateMultiDocUI();
+
+    if (mode === 'batch') {
+        showToast(`批量盖章：在第一份文件调整印章，导出时自动套用到其余 ${state.docs.length - 1} 份`);
+    } else {
+        showToast('逐份盖章：使用画布两侧按钮切换文件，分别调整印章');
+    }
+}
+
+function updateMultiDocUI() {
+    const isMulti = state.docs.length > 1;
+    dom.multiModeBar?.classList.toggle('hidden', !isMulti);
+
+    const showNav = isMulti && state.sealMode === 'sequence';
+    dom.btnDocPrev?.classList.toggle('hidden', !showNav);
+    dom.btnDocNext?.classList.toggle('hidden', !showNav);
+
+    if (dom.multiDocIndicator) {
+        dom.multiDocIndicator.textContent = isMulti ? `${state.activeDocIndex + 1}/${state.docs.length}` : '';
+    }
+
+    document.querySelectorAll('[data-sealmode]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.sealmode === state.sealMode);
+    });
+
+    if (dom.btnDocPrev) dom.btnDocPrev.disabled = state.activeDocIndex <= 0;
+    if (dom.btnDocNext) dom.btnDocNext.disabled = state.activeDocIndex >= state.docs.length - 1;
 }
 
 function renderImageFile(file) {
@@ -1043,10 +1329,13 @@ async function renderPDFPage(pageNum) {
     const rotation = normalizeAngle((page.rotate || 0) + (state.doc.rotation || 0));
     const viewport = page.getViewport({ scale: 2.0, rotation });
 
+    state.doc.currentPage = pageNum;
     state.doc.originalWidth = viewport.width;
     state.doc.originalHeight = viewport.height;
+    state.doc.pageDims[pageNum] = { w: viewport.width, h: viewport.height };
     dom.docCanvas.width = viewport.width;
     dom.docCanvas.height = viewport.height;
+    syncStageSize();
     
     const ctx = dom.docCanvas.getContext('2d');
     await page.render({ canvasContext: ctx, viewport: viewport }).promise;
@@ -1057,6 +1346,7 @@ async function renderPDFPage(pageNum) {
 }
 
 function syncStageSize() {
+    dom.canvasStage.classList.remove('hidden');
     dom.stampLayer.style.width = dom.docCanvas.width + 'px';
     dom.stampLayer.style.height = dom.docCanvas.height + 'px';
     dom.canvasStage.style.width = dom.docCanvas.width + 'px';
@@ -1480,6 +1770,56 @@ function resetViewFit() {
     applyTransform();
 }
 
+// --- 页面尺寸 / 批量套印 ---
+function getDocPageSize(doc, pageNum) {
+    if (doc.type === 'image') {
+        return { w: doc.originalWidth, h: doc.originalHeight };
+    }
+    return doc.pageDims[pageNum] || { w: doc.originalWidth, h: doc.originalHeight };
+}
+
+// 获取某文档某页面最终应绘制的印章（批量模式下自动套用第一份的印章）
+function getStampsForPage(doc, pageNum) {
+    if (state.docs.length > 1 && state.sealMode === 'batch' && doc !== state.docs[0]) {
+        return mapBatchStamps(doc, pageNum);
+    }
+    return doc.placedStamps[pageNum] || [];
+}
+
+// 把第一份文件的印章按页面比例映射到目标文件
+function mapBatchStamps(targetDoc, pageNum) {
+    const srcDoc = state.docs[0];
+    if (!srcDoc) return [];
+
+    let srcPage = null;
+    if ((srcDoc.placedStamps[pageNum] || []).length) {
+        srcPage = pageNum;
+    } else if (srcDoc.totalPages === 1) {
+        const stampedPage = Object.keys(srcDoc.placedStamps).find(p => (srcDoc.placedStamps[p] || []).length);
+        if (stampedPage) srcPage = Number(stampedPage);
+    }
+    if (srcPage === null) return [];
+
+    const srcStamps = srcDoc.placedStamps[srcPage] || [];
+    const srcSize = getDocPageSize(srcDoc, srcPage);
+    const tgtSize = getDocPageSize(targetDoc, pageNum);
+    if (!srcSize.w || !srcSize.h || !tgtSize.w || !tgtSize.h) return [];
+
+    const k = Math.min(tgtSize.w / srcSize.w, tgtSize.h / srcSize.h);
+    return srcStamps.map(stamp => {
+        const cx = (stamp.x + stamp.width / 2) / srcSize.w * tgtSize.w;
+        const cy = (stamp.y + stamp.height / 2) / srcSize.h * tgtSize.h;
+        return {
+            ...stamp,
+            id: `batch-${stamp.id}-${pageNum}`,
+            x: cx - (stamp.width * k) / 2,
+            y: cy - (stamp.height * k) / 2,
+            width: stamp.width * k,
+            height: stamp.height * k
+        };
+    });
+}
+
 // --- 1:1 高保真导出 ---
 async function exportDocument(format) {
     if (!state.doc.file) return;
@@ -1487,13 +1827,26 @@ async function exportDocument(format) {
     else await exportAsImage(format);
 }
 
-async function renderHighResPageCanvas(pageNum) {
-    const rot = normalizeAngle(state.doc.rotation || 0);
+// 串行渲染队列：避免缩略图、预览、导出同时渲染同一个 PDF 页面
+let renderQueue = Promise.resolve();
+function enqueueRenderTask(task) {
+    const run = renderQueue.then(task, task);
+    renderQueue = run.then(() => {}, () => {});
+    return run;
+}
+
+// 通用页面渲染：支持指定文档与渲染比例，供导出 / 缩略图 / 预览复用
+function renderDocPageCanvas(doc, pageNum, pdfScale = 2.0) {
+    return enqueueRenderTask(() => renderDocPageCanvasTask(doc, pageNum, pdfScale));
+}
+
+async function renderDocPageCanvasTask(doc, pageNum, pdfScale = 2.0) {
+    const rot = normalizeAngle(doc.rotation || 0);
     const offCanvas = document.createElement('canvas');
     const ctx = offCanvas.getContext('2d');
 
-    if (state.doc.type === 'image') {
-        const img = state.doc.imageObj;
+    if (doc.type === 'image') {
+        const img = doc.imageObj;
         if (!img) return null;
 
         const iw = img.naturalWidth || img.width;
@@ -1508,19 +1861,22 @@ async function renderHighResPageCanvas(pageNum) {
         ctx.rotate((rot * Math.PI) / 180);
         ctx.drawImage(img, -iw / 2, -ih / 2);
         ctx.restore();
-    } else if (state.doc.type === 'pdf') {
-        const page = await state.doc.pdfDoc.getPage(pageNum);
+    } else if (doc.type === 'pdf') {
+        if (!doc.pdfDoc) return null;
+        const page = await doc.pdfDoc.getPage(pageNum);
         const pageRot = normalizeAngle((page.rotate || 0) + rot);
-        const viewport = page.getViewport({ scale: 2.0, rotation: pageRot });
+        const viewport = page.getViewport({ scale: pdfScale, rotation: pageRot });
 
         offCanvas.width  = viewport.width;
         offCanvas.height = viewport.height;
 
         await page.render({ canvasContext: ctx, viewport }).promise;
+    } else {
+        return null;
     }
 
-    // 绘制印章
-    const stamps = state.placedStamps[pageNum] || [];
+    // 绘制印章（批量模式下自动使用套印结果）
+    const stamps = getStampsForPage(doc, pageNum);
     for (let stamp of stamps) {
         ctx.save();
         ctx.globalAlpha = stamp.opacity;
@@ -1543,11 +1899,17 @@ async function renderHighResPageCanvas(pageNum) {
             renderTarget = createColorOverlayCanvas(stamp.imgObj, stamp.overlayColor);
         }
 
-        ctx.drawImage(renderTarget, -stamp.width / 2, -stamp.height / 2, stamp.width, stamp.height);
+        if (renderTarget) {
+            ctx.drawImage(renderTarget, -stamp.width / 2, -stamp.height / 2, stamp.width, stamp.height);
+        }
         ctx.restore();
     }
 
     return offCanvas;
+}
+
+async function renderHighResPageCanvas(pageNum) {
+    return renderDocPageCanvas(state.doc, pageNum, 2.0);
 }
 
 async function exportAsImage(format) {
@@ -1590,4 +1952,328 @@ async function exportAsPDF() {
 
     const filename = generateExportFilename('pdf');
     pdfDoc.save(filename);
+}
+
+// ============================================================
+// 多文件导出结果弹窗：缩略图列表 / 单选多选 / 大图预览 / ZIP
+// ============================================================
+function escapeHtml(str) {
+    return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function sanitizeBaseName(name) {
+    return (name || '文档')
+        .replace(/\.[^/.]+$/, '')
+        .replace(/[\\/:*?"<>|]/g, '_') || '文档';
+}
+
+function canvasToBlob(canvas, type, quality) {
+    return new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+}
+
+function triggerDownloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.download = filename;
+    link.href = url;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function downscaleCanvas(canvas, maxW) {
+    const ratio = Math.min(1, maxW / canvas.width);
+    const w = Math.max(1, Math.round(canvas.width * ratio));
+    const h = Math.max(1, Math.round(canvas.height * ratio));
+    const small = document.createElement('canvas');
+    small.width = w;
+    small.height = h;
+    small.getContext('2d').drawImage(canvas, 0, 0, w, h);
+    return small;
+}
+
+function getPreviewPage(doc) {
+    for (let i = 1; i <= doc.totalPages; i++) {
+        if (getStampsForPage(doc, i).length > 0) return i;
+    }
+    return 1;
+}
+
+function openResultsModal() {
+    resultsState.format = 'pdf';
+    resultsState.generating = false;
+    resultsState.items = state.docs.map(doc => ({ doc, selected: true, thumbUrl: null }));
+
+    if (dom.resultFormatSeg) {
+        dom.resultFormatSeg.querySelectorAll('button').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.format === 'pdf');
+        });
+    }
+
+    renderResultsList();
+    renderResultSelectionState();
+    dom.modalExportResults?.classList.add('show');
+    dom.modalBackdrop?.classList.add('show');
+    generateResultThumbnails();
+}
+
+function renderResultsList() {
+    if (!dom.resultList) return;
+    dom.resultList.innerHTML = '';
+
+    resultsState.items.forEach((item, idx) => {
+        const doc = item.doc;
+        const row = document.createElement('div');
+        row.className = `result-item ${item.selected ? 'selected' : ''}`;
+        row.dataset.index = idx;
+        row.innerHTML = `
+            <label class="result-check" title="选择此文件">
+                <input type="checkbox" data-role="select" data-index="${idx}" ${item.selected ? 'checked' : ''}>
+            </label>
+            <div class="result-thumb" data-role="thumb" data-index="${idx}" title="点击预览大图">
+                ${item.thumbUrl
+                    ? `<img src="${item.thumbUrl}" alt="">`
+                    : `<div class="result-thumb-loading"><i class="fa-solid fa-spinner fa-spin"></i></div>`}
+                ${doc.totalPages > 1 ? `<span class="result-page-badge">${doc.totalPages}页</span>` : ''}
+            </div>
+            <div class="result-info">
+                <div class="result-name" title="${escapeHtml(doc.name)}">${escapeHtml(doc.name)}</div>
+                <div class="result-meta">${doc.type === 'pdf' ? 'PDF' : '图片'} · ${doc.totalPages} 页</div>
+            </div>
+            <button class="result-download-one" data-role="download" data-index="${idx}" title="单独下载">
+                <i class="fa-solid fa-download"></i>
+            </button>
+        `;
+        dom.resultList.appendChild(row);
+    });
+}
+
+function renderResultSelectionState() {
+    const items = resultsState.items;
+    const selectedCount = items.filter(it => it.selected).length;
+
+    if (dom.resultCount) {
+        dom.resultCount.textContent = `已选 ${selectedCount} 份`;
+    }
+    if (dom.checkAllResults) {
+        dom.checkAllResults.checked = items.length > 0 && selectedCount === items.length;
+        dom.checkAllResults.indeterminate = selectedCount > 0 && selectedCount < items.length;
+    }
+    if (dom.resultList) {
+        dom.resultList.querySelectorAll('.result-item').forEach(row => {
+            const idx = Number(row.dataset.index);
+            const selected = !!items[idx]?.selected;
+            row.classList.toggle('selected', selected);
+            const checkbox = row.querySelector('[data-role="select"]');
+            if (checkbox) checkbox.checked = selected;
+        });
+    }
+}
+
+async function generateResultThumbnails() {
+    for (let i = 0; i < resultsState.items.length; i++) {
+        const item = resultsState.items[i];
+        const doc = item.doc;
+        const pageNum = getPreviewPage(doc);
+        try {
+            const canvas = await renderDocPageCanvas(doc, pageNum, 0.9);
+            if (canvas) {
+                item.thumbUrl = downscaleCanvas(canvas, 320).toDataURL('image/jpeg', 0.82);
+            }
+        } catch (e) {
+            console.warn('缩略图生成失败', e);
+        }
+        const thumbEl = dom.resultList?.querySelector(`.result-thumb[data-index="${i}"]`);
+        if (thumbEl) {
+            thumbEl.innerHTML = item.thumbUrl
+                ? `<img src="${item.thumbUrl}" alt="">`
+                : `<div class="result-thumb-loading"><i class="fa-regular fa-file"></i></div>`;
+        }
+    }
+}
+
+function closeResultsModal() {
+    dom.modalExportResults?.classList.remove('show');
+    dom.resultPreviewOverlay?.classList.remove('show');
+    dom.modalBackdrop?.classList.remove('show');
+}
+
+// --- 大图预览 ---
+function openResultPreview(index, pageNum) {
+    const item = resultsState.items[index];
+    if (!item) return;
+    resultsState.preview = { index, pageNum: pageNum || 1 };
+    if (dom.resultPreviewTitle) dom.resultPreviewTitle.textContent = item.doc.name;
+    dom.resultPreviewOverlay?.classList.add('show');
+    renderPreviewPage();
+}
+
+async function renderPreviewPage() {
+    const { index, pageNum } = resultsState.preview;
+    const item = resultsState.items[index];
+    if (!item) return;
+    const doc = item.doc;
+
+    if (dom.resultPreviewPage) dom.resultPreviewPage.textContent = `${pageNum}/${doc.totalPages}`;
+    if (dom.btnPrevPreview) dom.btnPrevPreview.disabled = pageNum <= 1;
+    if (dom.btnNextPreview) dom.btnNextPreview.disabled = pageNum >= doc.totalPages;
+    if (dom.resultPreviewImg) dom.resultPreviewImg.style.opacity = '0.35';
+
+    try {
+        const canvas = await renderDocPageCanvas(doc, pageNum, doc.type === 'pdf' ? 1.6 : 2.0);
+        if (canvas && dom.resultPreviewImg) {
+            dom.resultPreviewImg.src = canvas.toDataURL('image/jpeg', 0.95);
+        }
+    } catch (e) {
+        showToast('预览生成失败，请重试');
+    } finally {
+        if (dom.resultPreviewImg) dom.resultPreviewImg.style.opacity = '1';
+    }
+}
+
+function changePreviewPage(delta) {
+    const { index, pageNum } = resultsState.preview;
+    const doc = resultsState.items[index]?.doc;
+    if (!doc) return;
+    const next = pageNum + delta;
+    if (next < 1 || next > doc.totalPages) return;
+    resultsState.preview.pageNum = next;
+    renderPreviewPage();
+}
+
+function closeResultPreview() {
+    dom.resultPreviewOverlay?.classList.remove('show');
+}
+
+// --- 生成导出文件（不直接下载） ---
+async function buildDocExportFiles(doc, format) {
+    const base = sanitizeBaseName(doc.name);
+    const files = [];
+
+    if (format === 'pdf') {
+        const { jsPDF } = window.jspdf;
+        let pdfDoc = null;
+
+        for (let i = 1; i <= doc.totalPages; i++) {
+            const canvas = await renderDocPageCanvas(doc, i, 2.0);
+            if (!canvas) continue;
+
+            const imgData = canvas.toDataURL('image/jpeg', 0.92);
+            const orient = canvas.width > canvas.height ? 'l' : 'p';
+
+            if (pdfDoc === null) {
+                pdfDoc = new jsPDF({ orientation: orient, unit: 'px', format: [canvas.width, canvas.height] });
+            } else {
+                pdfDoc.addPage([canvas.width, canvas.height], orient);
+            }
+            pdfDoc.addImage(imgData, 'JPEG', 0, 0, canvas.width, canvas.height);
+        }
+
+        if (pdfDoc) {
+            files.push({ name: `${base}.pdf`, blob: pdfDoc.output('blob') });
+        }
+        return files;
+    }
+
+    const mime = format === 'png' ? 'image/png' : 'image/jpeg';
+    const ext = format === 'png' ? 'png' : 'jpg';
+
+    for (let i = 1; i <= doc.totalPages; i++) {
+        const canvas = await renderDocPageCanvas(doc, i, 2.0);
+        if (!canvas) continue;
+        const blob = await canvasToBlob(canvas, mime, 0.95);
+        if (!blob) continue;
+        const suffix = doc.totalPages > 1 ? `_第${i}页` : '';
+        files.push({ name: `${base}${suffix}.${ext}`, blob });
+    }
+    return files;
+}
+
+async function downloadResultItem(index) {
+    const item = resultsState.items[index];
+    if (!item) return;
+
+    showToast(`正在生成：${item.doc.name}`);
+    try {
+        const files = await buildDocExportFiles(item.doc, resultsState.format);
+        if (!files.length) {
+            showToast('导出失败，请重试');
+            return;
+        }
+        for (let i = 0; i < files.length; i++) {
+            triggerDownloadBlob(files[i].blob, files[i].name);
+            if (files.length > 1) await new Promise(r => setTimeout(r, 300));
+        }
+        showToast('下载已开始');
+    } catch (e) {
+        console.error(e);
+        showToast('导出失败，请重试');
+    }
+}
+
+async function downloadSelectedResults() {
+    const selected = resultsState.items.filter(item => item.selected);
+    if (!selected.length) {
+        showToast('请先选择要下载的文件');
+        return;
+    }
+    if (resultsState.generating) return;
+
+    const btn = dom.btnDownloadSelected;
+    const originalHtml = btn ? btn.innerHTML : '';
+    resultsState.generating = true;
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 正在生成...';
+    }
+
+    try {
+        if (!window.JSZip) {
+            // 兜底：逐个下载
+            for (let i = 0; i < selected.length; i++) {
+                const idx = resultsState.items.indexOf(selected[i]);
+                await downloadResultItem(idx);
+            }
+            return;
+        }
+
+        const zip = new JSZip();
+        const usedNames = new Set();
+
+        for (let i = 0; i < selected.length; i++) {
+            const item = selected[i];
+            showToast(`正在打包 ${i + 1}/${selected.length}：${item.doc.name}`);
+            const files = await buildDocExportFiles(item.doc, resultsState.format);
+            files.forEach(f => {
+                let name = f.name;
+                let n = 1;
+                while (usedNames.has(name)) {
+                    name = f.name.replace(/(\.[^.]+)$/, `_${n++}$1`);
+                }
+                usedNames.add(name);
+                zip.file(name, f.blob);
+            });
+        }
+
+        const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'DEFLATE' });
+        const now = new Date();
+        const dateStr = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+        triggerDownloadBlob(zipBlob, `已盖章文档_${dateStr}.zip`);
+        showToast('批量打包下载完成');
+    } catch (e) {
+        console.error(e);
+        showToast('打包失败，请重试');
+    } finally {
+        resultsState.generating = false;
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = originalHtml;
+        }
+    }
 }
